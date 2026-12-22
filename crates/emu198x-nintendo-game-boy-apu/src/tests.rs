@@ -39,6 +39,51 @@ fn enabling_apu_resets_frame_sequencer() {
     assert_eq!(apu.frame_step, 0);
 }
 
+/// SameSuite `div_write_trigger_10`: with length 2 and the divider bit high
+/// at power-on, the first falling edge clocks nothing and the second expires
+/// the counter, which the length-enable quirk had already taken to 1.
+#[test]
+fn power_on_with_the_divider_bit_high_misses_one_step() {
+    // Without the miss the quirk does not apply, and edges 1 and 3 clock it.
+    for (start, expected) in [(0x1000, 2), (0x0000, 3), (0x2000, 3)] {
+        let mut apu = Apu::new();
+        apu.tick(start);
+        apu.write(REG_NR52, 0x80);
+        apu.write(0xFF12, 0xF0);
+        apu.write(0xFF11, 0x3E); // length 2
+        apu.write(0xFF14, 0xC0); // trigger, length enabled
+        let (mut div, mut edges) = (start, 0);
+        while apu.read(REG_NR52) & 1 != 0 {
+            div = run_t(&mut apu, div, 0x2000);
+            edges += 1;
+            assert!(edges < 8, "the length counter never expired");
+        }
+        assert_eq!(edges, expected, "divider {start:#06X}");
+    }
+}
+
+#[test]
+fn pcm_registers_report_each_channels_level() {
+    let mut apu = Apu::new();
+    apu.write(REG_NR52, 0x80);
+    apu.write(0xFF17, 0xA0); // channel 2, volume 10
+    apu.write(0xFF16, 0xC0); // 75% duty
+    apu.write(0xFF18, 0xFF);
+    apu.write(0xFF19, 0x87);
+    for addr in WAVE_RAM_START..=WAVE_RAM_END {
+        apu.write(addr, 0xCC);
+    }
+    apu.write(0xFF1A, 0x80);
+    apu.write(0xFF1C, 0x40); // channel 3 at half volume
+    apu.write(0xFF1D, 0xFF);
+    apu.write(0xFF1E, 0x87);
+    run_t(&mut apu, 0, 12);
+    assert_eq!(apu.pcm12(), 0xA0);
+    assert_eq!(apu.pcm34(), 0x06);
+    apu.write(REG_NR52, 0x00);
+    assert_eq!((apu.pcm12(), apu.pcm34()), (0, 0));
+}
+
 #[test]
 fn disabling_apu_preserves_length_counters() {
     let mut apu = Apu::new();

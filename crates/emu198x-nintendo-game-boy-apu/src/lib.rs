@@ -46,6 +46,11 @@ pub const MASTER_HZ: u32 = 4_194_304;
 /// Output sample rate per channel.
 pub const SAMPLE_RATE_HZ: u32 = 48_000;
 
+/// The frame-sequencer step after the APU is switched on with the divider bit
+/// already high: the next edge clocks nothing and leads to step 0. It lives in
+/// the step counter so that saved states keep their layout.
+const MISSED_STEP: u8 = 0xFF;
+
 /// Game Boy APU channel identifier for host-side mixer controls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -224,7 +229,7 @@ pub struct Apu {
 
     wave_ram: [u8; 16],
 
-    /// Frame sequencer step (0..=7).
+    /// Frame sequencer step (0..=7), or [`MISSED_STEP`].
     frame_step: u8,
     /// Previous state of timer counter bit 12 — the frame sequencer
     /// clocks on its falling edge.
@@ -304,12 +309,15 @@ impl Apu {
     /// internal 16-bit counter at this T-cycle; the frame sequencer
     /// uses bit 12 for its own clocking.
     pub fn tick(&mut self, div_counter: u16) {
+        // Followed while the APU is off too: switching it on needs to know
+        // whether the bit is high.
+        let div_bit = (div_counter & 0x1000) != 0;
+        let frame_edge = self.prev_div_bit && !div_bit;
+        self.prev_div_bit = div_bit;
         if self.enabled {
-            let div_bit = (div_counter & 0x1000) != 0;
-            if self.prev_div_bit && !div_bit {
+            if frame_edge {
                 self.step_frame_sequencer();
             }
-            self.prev_div_bit = div_bit;
 
             // The channel frequency timers run at 2 MHz — one step per
             // two T-cycles. Every channel's reload value is calibrated
@@ -393,6 +401,24 @@ impl Apu {
     /// Sets one channel's host-side gain, clamped to `0.0..=1.0`.
     pub fn set_channel_gain(&mut self, channel: ApuChannel, gain: f32) {
         self.audio_controls.set_channel_gain(channel, gain);
+    }
+
+    /// The Game Boy Color's PCM12 register (`$FF76`): channel 1's 4-bit
+    /// output level in the low nibble, channel 2's in the high.
+    ///
+    /// [Pan Docs](https://gbdev.io/pandocs/Audio_details.html) describes both
+    /// PCM registers. The original Game Boy has neither, so the machine
+    /// decides whether to map them.
+    #[must_use]
+    pub fn pcm12(&self) -> u8 {
+        self.ch1.digital() | (self.ch2.digital() << 4)
+    }
+
+    /// The Game Boy Color's PCM34 register (`$FF77`): channel 3's 4-bit
+    /// output level in the low nibble, channel 4's in the high.
+    #[must_use]
+    pub fn pcm34(&self) -> u8 {
+        self.ch3.digital() | (self.ch4.digital() << 4)
     }
 
     /// Reads an APU register or wave-RAM byte.
@@ -503,8 +529,10 @@ impl Apu {
         let was_enabled = self.enabled;
         self.enabled = (value & 0x80) != 0;
         if !was_enabled && self.enabled {
-            // Enabling resets the frame sequencer.
-            self.frame_step = 0;
+            // Enabling resets the frame sequencer. With the divider bit
+            // already high, the first falling edge is missed: SameSuite's
+            // `div_write_trigger_10` shows it on a DMG-B and a CGB.
+            self.frame_step = if self.prev_div_bit { MISSED_STEP } else { 0 };
         }
         if was_enabled && !self.enabled {
             // Disabling clears all registers EXCEPT length counters
@@ -536,7 +564,8 @@ impl Apu {
     /// gate on this.
     fn first_half(&self) -> bool {
         // Length clocks on even steps (0, 2, 4, 6). If frame_step is
-        // odd, the next step is non-length → first half.
+        // odd, the next step is non-length → first half. MISSED_STEP is
+        // odd, so waiting for the missed edge counts as a first half too.
         (self.frame_step & 1) == 1
     }
 
@@ -562,7 +591,7 @@ impl Apu {
             }
             _ => {}
         }
-        self.frame_step = (self.frame_step + 1) & 0x07;
+        self.frame_step = self.frame_step.wrapping_add(1) & 0x07;
     }
 
     fn emit_sample(&mut self) {

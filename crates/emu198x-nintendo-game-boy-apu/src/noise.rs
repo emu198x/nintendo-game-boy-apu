@@ -97,6 +97,15 @@ impl Noise {
         if (self.lfsr & 1) == 0 { amp } else { -amp }
     }
 
+    /// The channel's 4-bit level before its DAC, as PCM34 reports it.
+    pub(crate) fn digital(&self) -> u8 {
+        if self.enabled && self.lfsr & 1 == 0 {
+            self.current_volume
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn step_length(&mut self) {
         if self.length_enable && self.length_timer > 0 {
             self.length_timer -= 1;
