@@ -91,7 +91,7 @@ These are places where I don't know that the crate is right.
 
 - **APU timing inside a cycle.** Most of SameSuite's per-channel tests fail,
   so channel start-up delays, restarts and frequency changes are not right to
-  the cycle. The six tests of the divider pass. The
+  the cycle. The five tests of the divider pass. The
   [Game Boy repository](https://github.com/emu198x/nintendo-game-boy#samesuite)
   records the result for each program and model.
 - **Which half of the clock the channels run on.** The channels advance on
