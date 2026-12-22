@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/emu198x/nintendo-game-boy-apu/compare/emu198x-nintendo-game-boy-apu-v0.1.1...emu198x-nintendo-game-boy-apu-v0.1.2) - 2026-12-22
+
+### Added
+
+- report channel levels and miss a step when powered on late
+
 ## [0.1.1] - 2026-11-30
 
 ### Changed
