@@ -127,6 +127,16 @@ impl Square {
         }
     }
 
+    /// The channel's 4-bit level before its DAC, as PCM12 reports it.
+    pub(crate) fn digital(&self) -> u8 {
+        let high = DUTY_TABLE[usize::from(self.duty & 0b11)][usize::from(self.duty_position)] == 1;
+        if self.enabled && high {
+            self.current_volume
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn step_length(&mut self) {
         if self.length_enable && self.length_timer > 0 {
             self.length_timer -= 1;

@@ -21,6 +21,10 @@ The crate models the DMG APU, registers `$FF10` to `$FF26` and wave RAM at
 - **Channel 4:** noise from a 15-bit or 7-bit shift register.
 - **Frame sequencer:** it steps on the falling edge of bit 12 of the timer's
   internal counter. Length counters, sweep and envelopes hang off it.
+- **Power-on:** switching the APU on while that bit is already high misses
+  the first step.
+- **PCM12 and PCM34:** the Game Boy Color's readable output levels. `pcm12()`
+  and `pcm34()` give the values; the machine decides whether to map them.
 - **Output:** one stereo pair of `f32` samples at 48 kHz, made by a
   fractional accumulator over the 4.194304 MHz master clock.
 
@@ -85,10 +89,11 @@ No accuracy bugs are open against this chip.
 
 These are places where I don't know that the crate is right.
 
-- **APU timing inside a cycle.** I have not measured the APU's sub-cycle
-  timing with the same-suite tests, and no result is recorded by hardware
-  model. The Blargg `dmg_sound` results cover a different suite.
-  ([emu198x#2529](https://github.com/emu198x/emu198x/issues/2529))
+- **APU timing inside a cycle.** Most of SameSuite's per-channel tests fail,
+  so channel start-up delays, restarts and frequency changes are not right to
+  the cycle. The six tests of the divider pass. The
+  [Game Boy repository](https://github.com/emu198x/nintendo-game-boy#samesuite)
+  records the result for each program and model.
 - **Which half of the clock the channels run on.** The channels advance on
   every second T-cycle, locked to the low bit of the timer counter. The
   source says no passing test pins down which parity is right, because the

@@ -72,6 +72,17 @@ impl Wave {
         f32::from(shifted) / 7.5 - 1.0
     }
 
+    /// The channel's 4-bit level before its DAC, as PCM34 reports it.
+    pub(crate) fn digital(&self) -> u8 {
+        if !self.enabled {
+            return 0;
+        }
+        match self.volume_code & 0b11 {
+            0 => 0,
+            code => self.current_sample >> (code - 1),
+        }
+    }
+
     pub(crate) fn step_length(&mut self) {
         if self.length_enable && self.length_timer > 0 {
             self.length_timer -= 1;
