@@ -12,13 +12,17 @@ retro-computing emulators. The Game Boy and Game Boy Color machines use it.
 
 ## What it models
 
-The crate models the DMG APU, registers `$FF10` to `$FF26` and wave RAM at
+The crate models the APU of the original Game Boy (DMG) and the Game Boy
+Color (CGB), registers `$FF10` to `$FF26` and wave RAM at
 `$FF30` to `$FF3F`.
 
 - **Channel 1:** a square wave with frequency sweep.
 - **Channel 2:** a square wave without sweep.
 - **Channel 3:** a 32-step wave table played from wave RAM.
-- **Channel 4:** noise from a 15-bit or 7-bit shift register.
+- **Channel 4:** noise from a 15-bit or 7-bit shift register, clocked by a
+  divider and a 14-bit counter.
+- **Start-up and restart delays**, and when a write to a playing channel's
+  duty, frequency, sweep or envelope register takes effect.
 - **Frame sequencer:** it steps on the falling edge of bit 12 of the timer's
   internal counter. Length counters, sweep and envelopes hang off it.
 - **Power-on:** switching the APU on while that bit is already high misses
@@ -33,10 +37,12 @@ timer's internal counter, and reads and writes its registers. The caller
 also drains the samples. Host-side mixer controls, such as per-channel mute
 and gain, are not visible to emulated software.
 
-It covers the DMG. The source also offers a post-boot-ROM start state with
+An `Apu` starts as the DMG's. Call `set_color(true)` for the CGB's, which
+differs in wave RAM access while channel 3 plays and in what happens to the
+length counters when the APU is off. A saved state doesn't hold that choice, so
+call it again after loading one. The source also offers a post-boot-ROM start state with
 the sweep and envelope values of channel 1 as parameters, so a machine can
-give the values its own model leaves. I have not checked whether the Game Boy
-Color APU differs from the DMG one, or whether any DMG revision does.
+give the values its own model leaves.
 
 ## Using it
 
@@ -70,11 +76,13 @@ envelopes, wave RAM access and sample output.
 
 | Area | Checked against |
 |---|---|
-| Everything above | The tests name no source. |
+| Channel start-up and restart delays, writes to a playing channel, and wave RAM on a CGB | [SameSuite](https://github.com/LIJI32/SameSuite) and Blargg's `cgb_sound`. Each test names the program its numbers come from |
+| Everything else above | The tests name no source |
 
-Some source comments say a behaviour follows SameBoy, or fixes the output of
-Blargg's `09` test, but the tests here do not run those programs. No test
-compares the crate with a recording from a real Game Boy.
+The tests here do not run those programs. The
+[Game Boy repository](https://github.com/emu198x/nintendo-game-boy#samesuite)
+does, and also runs Blargg's `dmg_sound`. No test compares the crate with a
+recording from a real Game Boy.
 
 ## Known accuracy bugs
 
@@ -89,11 +97,19 @@ No accuracy bugs are open against this chip.
 
 These are places where I don't know that the crate is right.
 
-- **APU timing inside a cycle.** Most of SameSuite's per-channel tests fail,
-  so channel start-up delays, restarts and frequency changes are not right to
-  the cycle. The five tests of the divider pass. The
-  [Game Boy repository](https://github.com/emu198x/nintendo-game-boy#samesuite)
-  records the result for each program and model.
+- **The DMG's timing inside a cycle.** SameSuite's channel tests need a CGB,
+  and the crate follows the results it gives for a CPU CGB D or E. It uses the
+  same timing for the DMG, including the volume changes that a write to `NR12`
+  or `NR22` makes. Pan Docs says those differ between models.
+- **Other CGB revisions and the AGB.** SameSuite has a frequency write landing
+  one tick earlier on some of them, and extra length clocking on a CPU CGB B
+  and older. The crate models neither.
+- **A write to `NR42` on a playing channel.** SameSuite covers `NR12` and
+  `NR22` only, so channel 4's volume doesn't change until the next envelope
+  step.
+- **Channel 4 between whole cycles.** The delays with a divisor other than 0
+  were measured at normal speed, so half-cycle positions in double speed are an
+  assumption. So is the longer delay when such a channel is restarted.
 - **Which half of the clock the channels run on.** The channels advance on
   every second T-cycle, locked to the low bit of the timer counter. The
   source says no passing test pins down which parity is right, because the

@@ -3,6 +3,67 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The counter is 14 bits long.
+const COUNTER_MASK: u16 = 0x3FFF;
+
+/// 2 MHz ticks from a trigger until the divider starts, for the APU's clock
+/// `phase` at the trigger. Measured from SameSuite's `channel_4_delay`,
+/// `channel_4_align` and `channel_4_frequency_alignment`.
+const fn start_delay(divisor_code: u8, phase: u8, restart: bool) -> u8 {
+    let restart = if restart { 2 } else { 0 };
+    match divisor_code {
+        0 => 4 + (phase & 1) + restart,
+        1 => 3 + restart + ticks_to_grid(phase + 3 + restart),
+        _ => 2 + restart + ticks_to_grid(phase + 2 + restart),
+    }
+}
+
+/// With a divisor other than 0, the divider ticks only on every fourth 2 MHz
+/// tick, counted from when the APU was switched on. This is how many ticks
+/// remain from `phase` until the next of those.
+const fn ticks_to_grid(phase: u8) -> u8 {
+    2u8.wrapping_sub(phase) & 3
+}
+
+/// The divider and the counter it clocks.
+///
+/// Saved states hold both in the number that was once the LFSR's countdown.
+/// Any countdown from an older state is a valid pair, so at worst the first
+/// shift after loading one comes at the wrong moment.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(from = "u32", into = "u32")]
+struct NoiseClock {
+    /// 2 MHz ticks until the divider next clocks `counter`.
+    countdown: u8,
+    /// Counts the divider's output. The LFSR shifts when the bit that
+    /// `clock_shift` selects goes from 0 to 1.
+    counter: u16,
+}
+
+impl NoiseClock {
+    const fn new() -> Self {
+        Self {
+            countdown: 0,
+            counter: 0,
+        }
+    }
+}
+
+impl From<NoiseClock> for u32 {
+    fn from(clock: NoiseClock) -> Self {
+        Self::from(clock.countdown) | (Self::from(clock.counter) << 8)
+    }
+}
+
+impl From<u32> for NoiseClock {
+    fn from(bits: u32) -> Self {
+        Self {
+            countdown: (bits & 0xFF) as u8,
+            counter: (bits >> 8) as u16 & COUNTER_MASK,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Noise {
     pub enabled: bool,
@@ -21,7 +82,7 @@ pub(crate) struct Noise {
     pub divisor_code: u8,
     lfsr: u16,
 
-    period_timer: u32,
+    clock: NoiseClock,
 }
 
 impl Default for Noise {
@@ -46,7 +107,7 @@ impl Noise {
             width_mode: false,
             divisor_code: 0,
             lfsr: 0x7FFF,
-            period_timer: 0,
+            clock: NoiseClock::new(),
         }
     }
 
@@ -57,36 +118,40 @@ impl Noise {
     }
 
     pub(crate) fn tick(&mut self) {
-        if self.period_timer == 0 {
-            self.reload_period_timer();
-
-            // XOR bits 0 and 1, shift right, put result in bit 14.
-            let b0 = self.lfsr & 1;
-            let b1 = (self.lfsr >> 1) & 1;
-            let new_bit = b0 ^ b1;
-            self.lfsr >>= 1;
-            self.lfsr |= new_bit << 14;
-            if self.width_mode {
-                self.lfsr &= !0x40;
-                self.lfsr |= new_bit << 6;
+        if !self.enabled {
+            return;
+        }
+        self.clock.countdown = self.clock.countdown.saturating_sub(1);
+        if self.clock.countdown == 0 {
+            self.clock.countdown = self.divider();
+            let was_high = self.selected_bit();
+            self.clock.counter = self.clock.counter.wrapping_add(1) & COUNTER_MASK;
+            if !was_high && self.selected_bit() {
+                self.shift_lfsr();
             }
-        } else {
-            self.period_timer -= 1;
         }
     }
 
-    fn reload_period_timer(&mut self) {
-        let divisor: u32 = match self.divisor_code & 0x07 {
-            0 => 4,
-            1 => 8,
-            2 => 16,
-            3 => 24,
-            4 => 32,
-            5 => 40,
-            6 => 48,
-            _ => 56,
-        };
-        self.period_timer = divisor << self.clock_shift;
+    fn shift_lfsr(&mut self) {
+        // XOR bits 0 and 1, shift right, put result in bit 14.
+        let new_bit = (self.lfsr ^ (self.lfsr >> 1)) & 1;
+        self.lfsr = (self.lfsr >> 1) | (new_bit << 14);
+        if self.width_mode {
+            self.lfsr = (self.lfsr & !0x40) | (new_bit << 6);
+        }
+    }
+
+    /// The divider's period in 2 MHz ticks.
+    const fn divider(&self) -> u8 {
+        match self.divisor_code & 0x07 {
+            0 => 2,
+            code => code * 4,
+        }
+    }
+
+    /// The counter bit that clocks the LFSR. Shifts 14 and 15 select none.
+    const fn selected_bit(&self) -> bool {
+        (self.clock.counter >> self.clock_shift) & 1 != 0
     }
 
     pub(crate) fn sample(&self) -> f32 {
@@ -132,12 +197,14 @@ impl Noise {
         }
     }
 
-    fn trigger(&mut self) {
+    fn trigger(&mut self, phase: u8) {
+        let restart = self.enabled;
         self.enabled = self.dac_enabled;
         if self.length_timer == 0 {
             self.length_timer = 64;
         }
-        self.reload_period_timer();
+        self.clock.counter = 0;
+        self.clock.countdown = self.divider() + start_delay(self.divisor_code & 7, phase, restart);
         self.envelope_timer = self.envelope_period;
         self.current_volume = self.envelope_initial;
         self.lfsr = 0x7FFF;
@@ -171,17 +238,27 @@ impl Noise {
             | (self.divisor_code & 0x07)
     }
 
-    pub(crate) fn write_poly(&mut self, value: u8) {
+    pub(crate) fn write_poly(&mut self, value: u8, phase: u8) {
+        let old_divisor = self.divisor_code;
         self.clock_shift = (value >> 4) & 0x0F;
         self.width_mode = (value & 0x08) != 0;
         self.divisor_code = value & 0x07;
+        // A new divisor restarts the divider, unless its next tick is due
+        // within a cycle. That exception does not apply to divisor 0. This
+        // reproduces every case in SameSuite's `channel_4_freq_change`.
+        if self.divisor_code != old_divisor && (old_divisor == 0 || self.clock.countdown > 2) {
+            self.clock.countdown = self.divider();
+            if self.divisor_code != 0 {
+                self.clock.countdown += ticks_to_grid(phase);
+            }
+        }
     }
 
     pub(crate) fn read_length_enable(&self) -> u8 {
         0xBF | (if self.length_enable { 0x40 } else { 0 })
     }
 
-    pub(crate) fn write_length_enable(&mut self, value: u8, first_half: bool) {
+    pub(crate) fn write_length_enable(&mut self, value: u8, first_half: bool, phase: u8) {
         let was_enable = self.length_enable;
         let new_enable = (value & 0x40) != 0;
 
@@ -195,7 +272,7 @@ impl Noise {
 
         if (value & 0x80) != 0 {
             let was_zero = self.length_timer == 0;
-            self.trigger();
+            self.trigger(phase);
             if was_zero && self.length_enable && first_half {
                 self.length_timer -= 1;
             }
@@ -234,25 +311,15 @@ mod tests {
     // -- LFSR / tick --------------------------------------------------
 
     #[test]
-    fn tick_decrements_period_timer_when_nonzero() {
-        let mut n = Noise::new();
-        n.period_timer = 5;
-        n.tick();
-        assert_eq!(n.period_timer, 4);
-    }
-
-    #[test]
-    fn tick_reloads_and_advances_lfsr_in_15bit_mode() {
-        let mut n = Noise::new();
-        n.divisor_code = 0; // divisor 4
+    fn tick_shifts_lfsr_in_15bit_mode() {
+        let mut n = enabled_with_dac();
+        n.divisor_code = 0;
         n.clock_shift = 0;
         n.width_mode = false;
-        n.period_timer = 0;
         n.lfsr = 0x7FFF;
 
         // bits 0=1, bit 1=1, XOR=0; lfsr >> 1 = 0x3FFF, new bit 14 = 0.
         n.tick();
-        assert_eq!(n.period_timer, 4);
         assert_eq!(n.lfsr, 0x3FFF, "shifted right with new bit 14 = 0");
         // 7-bit feedback should NOT have touched bit 6 — still 1 from
         // the right-shift carrying old bit 7.
@@ -262,11 +329,10 @@ mod tests {
 
     #[test]
     fn tick_writes_bit_6_in_7bit_mode() {
-        let mut n = Noise::new();
+        let mut n = enabled_with_dac();
         n.divisor_code = 0;
         n.clock_shift = 0;
         n.width_mode = true;
-        n.period_timer = 0;
         // Bit 0 = 0, bit 1 = 1 → new_bit = 1, expect bit 6 = 1.
         n.lfsr = 0b10;
         n.tick();
@@ -276,11 +342,10 @@ mod tests {
 
     #[test]
     fn tick_clears_bit_6_in_7bit_mode_when_new_bit_zero() {
-        let mut n = Noise::new();
+        let mut n = enabled_with_dac();
         n.width_mode = true;
         n.divisor_code = 0;
         n.clock_shift = 0;
-        n.period_timer = 0;
         // bits 0=1, 1=1 → new_bit=0; pre-load bit 6 = 1 to verify it's
         // forced low.
         n.lfsr = 0x40 | 0b11;
@@ -288,38 +353,60 @@ mod tests {
         assert_eq!((n.lfsr >> 6) & 1, 0);
     }
 
-    // -- reload_period_timer divisor table ---------------------------
+    // -- divider and counter ------------------------------------------
+
+    /// 2 MHz ticks between two shifts of the LFSR, once it is running.
+    fn shift_period(value: u8) -> u32 {
+        let mut n = enabled_with_dac();
+        n.write_poly(value, 0);
+        let mut ticks_to_shift = || {
+            let before = n.lfsr;
+            (1..).find(|_| {
+                n.tick();
+                n.lfsr != before
+            })
+        };
+        ticks_to_shift();
+        ticks_to_shift().expect("a shift")
+    }
 
     #[test]
     fn divisor_table_covers_every_code() {
-        let cases = [
-            (0u8, 4u32),
-            (1, 8),
-            (2, 16),
-            (3, 24),
-            (4, 32),
-            (5, 40),
-            (6, 48),
-            (7, 56),
-        ];
-        for (code, expected) in cases {
-            let mut n = Noise::new();
-            n.divisor_code = code;
-            n.clock_shift = 0;
-            n.period_timer = 0;
-            n.tick();
-            assert_eq!(n.period_timer, expected, "divisor code {code}");
+        // 262144 / divisor Hz, with code 0 standing for a half.
+        for (code, expected) in [4, 8, 16, 24, 32, 40, 48, 56].into_iter().enumerate() {
+            assert_eq!(shift_period(code as u8), expected, "divisor code {code}");
         }
     }
 
     #[test]
     fn clock_shift_left_shifts_divisor() {
-        let mut n = Noise::new();
-        n.divisor_code = 1; // base = 8
-        n.clock_shift = 3; // 8 << 3 = 64
-        n.period_timer = 0;
-        n.tick();
-        assert_eq!(n.period_timer, 64);
+        assert_eq!(shift_period(0x31), 64);
+    }
+
+    #[test]
+    fn shifts_14_and_15_stop_the_lfsr() {
+        for shift in [0xE0, 0xF0] {
+            let mut n = enabled_with_dac();
+            n.write_poly(shift, 0);
+            for _ in 0..0x2_0000 {
+                n.tick();
+            }
+            assert_eq!(n.lfsr, 0x7FFF);
+        }
+    }
+
+    #[test]
+    fn saved_clocks_round_trip_whatever_their_age() {
+        let clock = NoiseClock {
+            countdown: 33,
+            counter: COUNTER_MASK,
+        };
+        let back = NoiseClock::from(u32::from(clock));
+        assert_eq!((back.countdown, back.counter), (33, COUNTER_MASK));
+
+        // The longest countdown an older state could hold.
+        let old = 56 << 15;
+        assert_eq!(u32::from(NoiseClock::from(old)), old);
     }
 
     // -- sample() -----------------------------------------------------
@@ -464,7 +551,7 @@ mod tests {
         n.envelope_initial = 7;
         n.envelope_period = 3;
         n.length_timer = 0;
-        n.write_length_enable(0x80, false); // trigger only
+        n.write_length_enable(0x80, false, 0); // trigger only
         assert!(n.enabled);
         assert_eq!(n.length_timer, 64);
         assert_eq!(n.current_volume, 7);
@@ -476,7 +563,7 @@ mod tests {
     fn trigger_with_dac_off_keeps_channel_disabled() {
         let mut n = Noise::new();
         n.dac_enabled = false;
-        n.write_length_enable(0x80, false);
+        n.write_length_enable(0x80, false, 0);
         assert!(!n.enabled);
     }
 
@@ -485,7 +572,7 @@ mod tests {
         let mut n = Noise::new();
         n.dac_enabled = true;
         n.length_timer = 30;
-        n.write_length_enable(0x80, false);
+        n.write_length_enable(0x80, false, 0);
         assert_eq!(n.length_timer, 30);
     }
 
@@ -534,7 +621,7 @@ mod tests {
     #[test]
     fn poly_round_trip() {
         let mut n = Noise::new();
-        n.write_poly(0xA8 | 0b011); // shift 0xA, width=1, divisor 3
+        n.write_poly(0xA8 | 0b011, 0); // shift 0xA, width=1, divisor 3
         assert_eq!(n.clock_shift, 0xA);
         assert!(n.width_mode);
         assert_eq!(n.divisor_code, 3);
@@ -544,7 +631,7 @@ mod tests {
     #[test]
     fn poly_width_mode_clear_round_trip() {
         let mut n = Noise::new();
-        n.write_poly(0x50); // shift=5, width=0, divisor 0
+        n.write_poly(0x50, 0); // shift=5, width=0, divisor 0
         assert!(!n.width_mode);
         assert_eq!(n.read_poly(), 0x50);
     }
@@ -564,7 +651,7 @@ mod tests {
         let mut n = Noise::new();
         n.length_timer = 4;
         n.length_enable = false;
-        n.write_length_enable(0x40, true); // enable, first half, no trigger
+        n.write_length_enable(0x40, true, 0); // enable, first half, no trigger
         assert_eq!(n.length_timer, 3);
         assert!(n.length_enable);
     }
@@ -576,7 +663,7 @@ mod tests {
         n.enabled = true;
         n.length_timer = 1;
         n.length_enable = false;
-        n.write_length_enable(0x40, true); // length quirk → 0, no trigger
+        n.write_length_enable(0x40, true, 0); // length quirk → 0, no trigger
         assert_eq!(n.length_timer, 0);
         assert!(!n.enabled);
     }
@@ -585,7 +672,7 @@ mod tests {
     fn enable_length_in_second_half_does_not_clock() {
         let mut n = Noise::new();
         n.length_timer = 4;
-        n.write_length_enable(0x40, false);
+        n.write_length_enable(0x40, false, 0);
         assert_eq!(n.length_timer, 4);
         assert!(n.length_enable);
     }
@@ -597,7 +684,7 @@ mod tests {
         let mut n = Noise::new();
         n.dac_enabled = true;
         n.length_timer = 0;
-        n.write_length_enable(0xC0, true); // enable + trigger, first half
+        n.write_length_enable(0xC0, true, 0); // enable + trigger, first half
         assert_eq!(n.length_timer, 63);
     }
 
@@ -606,7 +693,7 @@ mod tests {
         let mut n = Noise::new();
         n.length_timer = 4;
         n.length_enable = true;
-        n.write_length_enable(0x40, true); // already enabled — no quirk
+        n.write_length_enable(0x40, true, 0); // already enabled — no quirk
         assert_eq!(n.length_timer, 4);
     }
 }

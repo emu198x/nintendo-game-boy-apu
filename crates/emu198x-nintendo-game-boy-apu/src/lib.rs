@@ -208,7 +208,42 @@ fn sanitize_gain(gain: f32) -> f32 {
     }
 }
 
-/// Game Boy DMG APU.
+/// The frame sequencer's place and the channels' clock phase.
+///
+/// Saved states hold both in the byte that was once the step alone.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(from = "u8", into = "u8")]
+struct Timing {
+    /// Frame sequencer step (0..=7), or [`MISSED_STEP`].
+    frame_step: u8,
+    /// 2 MHz ticks since the APU was switched on, modulo 4. The channels'
+    /// slower clocks are divided down from that moment.
+    phase: u8,
+}
+
+impl From<Timing> for u8 {
+    fn from(timing: Timing) -> Self {
+        (timing.frame_step & 0x0F) | (timing.phase << 4)
+    }
+}
+
+impl From<u8> for Timing {
+    fn from(bits: u8) -> Self {
+        // An older state holds MISSED_STEP whole; every other byte here is
+        // below 0x80.
+        let legacy = bits == MISSED_STEP;
+        Self {
+            frame_step: if bits & 0x08 != 0 {
+                MISSED_STEP
+            } else {
+                bits & 0x07
+            },
+            phase: if legacy { 0 } else { (bits >> 4) & 0x03 },
+        }
+    }
+}
+
+/// The sound chip of the Game Boy and Game Boy Color.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Apu {
     enabled: bool,
@@ -229,8 +264,11 @@ pub struct Apu {
 
     wave_ram: [u8; 16],
 
-    /// Frame sequencer step (0..=7), or [`MISSED_STEP`].
-    frame_step: u8,
+    timing: Timing,
+    /// Whether this is a Game Boy Color's APU. The machine sets it, so it is
+    /// not part of a saved state. See [`Apu::set_color`].
+    #[serde(skip)]
+    color: bool,
     /// Previous state of timer counter bit 12 — the frame sequencer
     /// clocks on its falling edge.
     prev_div_bit: bool,
@@ -265,7 +303,8 @@ impl Apu {
             nr51: 0,
             audio_controls: AudioControls::default(),
             wave_ram: [0; 16],
-            frame_step: 0,
+            timing: Timing::default(),
+            color: false,
             prev_div_bit: false,
             sample_counter: 0,
             samples: VecDeque::with_capacity(8192),
@@ -298,11 +337,30 @@ impl Apu {
             nr51: 0xF3,
             audio_controls: AudioControls::default(),
             wave_ram: [0; 16],
-            frame_step: 0,
+            timing: Timing::default(),
+            color: false,
             prev_div_bit: false,
             sample_counter: 0,
             samples: VecDeque::with_capacity(8192),
         }
+    }
+
+    /// Chooses between the original Game Boy's APU, the default, and the Game
+    /// Boy Color's.
+    ///
+    /// They differ in two ways. Switching a Color's APU off clears the length
+    /// counters and locks them, where the original keeps them writable. The
+    /// other is wave RAM while channel 3 plays. On a Color, any
+    /// access reaches the byte being played, and a retrigger leaves the RAM
+    /// alone. On the original an access only lands as the channel fetches,
+    /// and a retrigger can corrupt the RAM.
+    /// [Pan Docs](https://gbdev.io/pandocs/Audio_Registers.html) describes
+    /// both.
+    ///
+    /// A saved state doesn't record the choice, so make it again after
+    /// loading one.
+    pub const fn set_color(&mut self, color: bool) {
+        self.color = color;
     }
 
     /// Advance the APU by one T-cycle. `div_counter` is the timer's
@@ -322,7 +380,7 @@ impl Apu {
             // The channel frequency timers run at 2 MHz — one step per
             // two T-cycles. Every channel's reload value is calibrated
             // for that cadence: square `(2048-f)*2`, wave `2047-f`,
-            // noise `divisor<<shift` with a halved divisor table —
+            // noise a divider of 2 or `code*4` —
             // matching SameBoy's 2-T-cycle APU clock unit. `tick` is
             // called once per T-cycle (4 MHz), so the channels advance
             // on only one DIV-counter parity; ticking every call ran
@@ -334,6 +392,7 @@ impl Apu {
             // wave-RAM-read-while-on edge that would constrain it is
             // still allow-listed.)
             if div_counter & 1 == 0 {
+                self.timing.phase = (self.timing.phase + 1) & 3;
                 self.ch1.tick();
                 self.ch2.tick();
                 self.ch3.tick(&self.wave_ram);
@@ -467,7 +526,7 @@ impl Apu {
 
     fn read_wave_ram(&self, addr: u16) -> u8 {
         if self.ch3.enabled {
-            if self.ch3.wave_just_read {
+            if self.color || self.ch3.wave_just_read {
                 self.wave_ram[usize::from(self.ch3.sample_position / 2)]
             } else {
                 0xFF
@@ -481,10 +540,11 @@ impl Apu {
     pub fn write(&mut self, addr: u16, value: u8) {
         // When the APU is disabled, most $FF10..$FF25 writes are
         // ignored. On DMG, length registers (NR11/21/31/41) are
-        // still writable, NR52 is always writable, and wave RAM is
-        // always writable.
+        // still writable, which they aren't on a Color. NR52 and wave
+        // RAM are always writable.
         if !self.enabled && (0xFF10..=0xFF25).contains(&addr) {
             match addr {
+                _ if self.color => {}
                 0xFF11 => self.ch1.write_length_only(value),
                 0xFF16 => self.ch2.write_length_only(value),
                 0xFF1B => self.ch3.write_length(value),
@@ -499,11 +559,15 @@ impl Apu {
             0xFF11 => self.ch1.write_duty_length(value),
             0xFF12 => self.ch1.write_envelope(value),
             0xFF13 => self.ch1.write_freq_lo(value),
-            0xFF14 => self.ch1.write_freq_hi(value, self.first_half()),
+            0xFF14 => self
+                .ch1
+                .write_freq_hi(value, self.first_half(), self.timing.phase & 1 != 0),
             0xFF16 => self.ch2.write_duty_length(value),
             0xFF17 => self.ch2.write_envelope(value),
             0xFF18 => self.ch2.write_freq_lo(value),
-            0xFF19 => self.ch2.write_freq_hi(value, self.first_half()),
+            0xFF19 => self
+                .ch2
+                .write_freq_hi(value, self.first_half(), self.timing.phase & 1 != 0),
             0xFF1A => self.ch3.write_dac_enable(value),
             0xFF1B => self.ch3.write_length(value),
             0xFF1C => self.ch3.write_volume(value),
@@ -511,12 +575,14 @@ impl Apu {
             0xFF1E => {
                 let first_half = self.first_half();
                 self.ch3
-                    .write_freq_hi(value, first_half, &mut self.wave_ram);
+                    .write_freq_hi(value, first_half, self.color, &mut self.wave_ram);
             }
             0xFF20 => self.ch4.write_length(value),
             0xFF21 => self.ch4.write_envelope(value),
-            0xFF22 => self.ch4.write_poly(value),
-            0xFF23 => self.ch4.write_length_enable(value, self.first_half()),
+            0xFF22 => self.ch4.write_poly(value, self.timing.phase),
+            0xFF23 => self
+                .ch4
+                .write_length_enable(value, self.first_half(), self.timing.phase),
             0xFF24 => self.nr50 = value,
             0xFF25 => self.nr51 = value,
             0xFF26 => self.write_nr52(value),
@@ -529,27 +595,34 @@ impl Apu {
         let was_enabled = self.enabled;
         self.enabled = (value & 0x80) != 0;
         if !was_enabled && self.enabled {
+            self.timing.phase = 0;
             // Enabling resets the frame sequencer. With the divider bit
             // already high, the first falling edge is missed: SameSuite's
             // `div_write_trigger_10` shows it on a DMG-B and a CGB.
-            self.frame_step = if self.prev_div_bit { MISSED_STEP } else { 0 };
+            self.timing.frame_step = if self.prev_div_bit { MISSED_STEP } else { 0 };
         }
         if was_enabled && !self.enabled {
-            // Disabling clears all registers EXCEPT length counters
-            // (DMG behaviour: lengths persist across power-off).
+            // Disabling clears all registers. The length counters persist
+            // on the original Game Boy but not on a Color.
             self.ch1.reset_preserve_length();
             self.ch2.reset_preserve_length();
             self.ch3.reset_preserve_length();
             self.ch4.reset_preserve_length();
+            if self.color {
+                self.ch1.length_timer = 0;
+                self.ch2.length_timer = 0;
+                self.ch3.length_timer = 0;
+                self.ch4.length_timer = 0;
+            }
             self.nr50 = 0;
             self.nr51 = 0;
-            self.frame_step = 0;
+            self.timing.frame_step = 0;
         }
     }
 
     fn write_wave_ram(&mut self, addr: u16, value: u8) {
         if self.ch3.enabled {
-            if self.ch3.wave_just_read {
+            if self.color || self.ch3.wave_just_read {
                 self.wave_ram[usize::from(self.ch3.sample_position / 2)] = value;
             }
         } else {
@@ -566,11 +639,11 @@ impl Apu {
         // Length clocks on even steps (0, 2, 4, 6). If frame_step is
         // odd, the next step is non-length → first half. MISSED_STEP is
         // odd, so waiting for the missed edge counts as a first half too.
-        (self.frame_step & 1) == 1
+        (self.timing.frame_step & 1) == 1
     }
 
     fn step_frame_sequencer(&mut self) {
-        match self.frame_step {
+        match self.timing.frame_step {
             0 | 4 => {
                 self.ch1.step_length();
                 self.ch2.step_length();
@@ -589,9 +662,13 @@ impl Apu {
                 self.ch2.step_envelope();
                 self.ch4.step_envelope();
             }
+            1 | 3 | 5 => {
+                self.ch1.step_expired_envelope();
+                self.ch2.step_expired_envelope();
+            }
             _ => {}
         }
-        self.frame_step = self.frame_step.wrapping_add(1) & 0x07;
+        self.timing.frame_step = self.timing.frame_step.wrapping_add(1) & 0x07;
     }
 
     fn emit_sample(&mut self) {

@@ -43,6 +43,9 @@ impl Wave {
 
     pub(crate) fn tick(&mut self, wave_ram: &[u8; 16]) {
         self.wave_just_read = false;
+        if !self.enabled {
+            return;
+        }
 
         if self.period_timer == 0 {
             self.period_timer = 2047 - self.frequency;
@@ -92,10 +95,16 @@ impl Wave {
         }
     }
 
-    fn trigger(&mut self, wave_ram: &mut [u8; 16]) {
+    fn trigger(&mut self, color: bool, wave_ram: &mut [u8; 16]) {
+        // Until the first fetch a restarted channel goes on playing its old
+        // sample, and one that was stopped plays 0 (SameSuite's
+        // `channel_3_restart_delay` and `channel_3_restart_stop_delay`).
+        if !self.enabled {
+            self.current_sample = 0;
+        }
         // DMG wave-RAM corruption: re-triggering while active with the
         // frequency timer about to clock corrupts wave RAM.
-        if self.enabled && self.period_timer == 0 {
+        if !color && self.enabled && self.period_timer == 0 {
             let offset = ((self.sample_position.wrapping_add(1)) / 2) & 0x0F;
             if offset < 4 {
                 wave_ram[0] = wave_ram[usize::from(offset)];
@@ -156,7 +165,13 @@ impl Wave {
         0xBF | (if self.length_enable { 0x40 } else { 0 })
     }
 
-    pub(crate) fn write_freq_hi(&mut self, value: u8, first_half: bool, wave_ram: &mut [u8; 16]) {
+    pub(crate) fn write_freq_hi(
+        &mut self,
+        value: u8,
+        first_half: bool,
+        color: bool,
+        wave_ram: &mut [u8; 16],
+    ) {
         let was_enable = self.length_enable;
         let new_enable = (value & 0x40) != 0;
 
@@ -172,7 +187,7 @@ impl Wave {
 
         if (value & 0x80) != 0 {
             let was_zero = self.length_timer == 0;
-            self.trigger(wave_ram);
+            self.trigger(color, wave_ram);
             if was_zero && self.length_enable && first_half {
                 self.length_timer -= 1;
             }
@@ -250,7 +265,7 @@ mod tests {
 
     #[test]
     fn tick_decrements_when_period_nonzero() {
-        let mut w = Wave::new();
+        let mut w = enabled_with_dac();
         w.period_timer = 5;
         let ram = [0u8; 16];
         w.tick(&ram);
@@ -260,7 +275,7 @@ mod tests {
 
     #[test]
     fn tick_advances_sample_position_and_reads_high_nibble() {
-        let mut w = Wave::new();
+        let mut w = enabled_with_dac();
         w.frequency = 2046; // period reload = 1
         w.period_timer = 0;
         w.sample_position = 0; // will become 1 after advance
@@ -275,7 +290,7 @@ mod tests {
 
     #[test]
     fn tick_high_nibble_when_position_even() {
-        let mut w = Wave::new();
+        let mut w = enabled_with_dac();
         w.frequency = 2047;
         w.period_timer = 0;
         w.sample_position = 1; // → 2 (even) after advance
@@ -288,7 +303,7 @@ mod tests {
 
     #[test]
     fn tick_wraps_sample_position_to_zero() {
-        let mut w = Wave::new();
+        let mut w = enabled_with_dac();
         w.frequency = 2047;
         w.period_timer = 0;
         w.sample_position = 31; // → 0 after wrap
@@ -368,7 +383,7 @@ mod tests {
         w.frequency = 0x00AB;
         let mut ram = [0u8; 16];
         // Top bits = 5; no length-enable, no trigger.
-        w.write_freq_hi(0b0000_0101, false, &mut ram);
+        w.write_freq_hi(0b0000_0101, false, false, &mut ram);
         assert_eq!(w.frequency, 0x05AB);
     }
 
@@ -384,7 +399,7 @@ mod tests {
         w.length_timer = 0;
         let mut ram = [0u8; 16];
         // Trigger + freq high bits = 3 → frequency = 0x3E8 = 1000.
-        w.write_freq_hi(0x83, false, &mut ram);
+        w.write_freq_hi(0x83, false, false, &mut ram);
         assert!(w.enabled);
         assert_eq!(w.length_timer, 256);
         assert_eq!(w.frequency, 1000);
@@ -399,7 +414,7 @@ mod tests {
         let mut w = Wave::new();
         w.dac_enabled = false;
         let mut ram = [0u8; 16];
-        w.write_freq_hi(0x80, false, &mut ram);
+        w.write_freq_hi(0x80, false, false, &mut ram);
         assert!(!w.enabled);
     }
 
@@ -409,7 +424,7 @@ mod tests {
         w.dac_enabled = true;
         w.length_timer = 50;
         let mut ram = [0u8; 16];
-        w.write_freq_hi(0x80, false, &mut ram);
+        w.write_freq_hi(0x80, false, false, &mut ram);
         assert_eq!(w.length_timer, 50);
     }
 
@@ -429,7 +444,7 @@ mod tests {
         let mut ram = [0u8; 16];
         ram[0] = 0x11;
         ram[1] = 0xAB;
-        w.write_freq_hi(0x80, false, &mut ram);
+        w.write_freq_hi(0x80, false, false, &mut ram);
         assert_eq!(ram[0], 0xAB);
     }
 
@@ -452,7 +467,7 @@ mod tests {
         ram[5] = 0xBB;
         ram[6] = 0xCC;
         ram[7] = 0xDD;
-        w.write_freq_hi(0x80, false, &mut ram);
+        w.write_freq_hi(0x80, false, false, &mut ram);
         assert_eq!(ram[0], 0xAA);
         assert_eq!(ram[1], 0xBB);
         assert_eq!(ram[2], 0xCC);
@@ -469,7 +484,7 @@ mod tests {
         let mut ram = [0u8; 16];
         ram[0] = 0x11;
         ram[1] = 0xAB;
-        w.write_freq_hi(0x80, false, &mut ram);
+        w.write_freq_hi(0x80, false, false, &mut ram);
         assert_eq!(ram[0], 0x11, "no corruption when period_timer != 0");
     }
 
@@ -483,7 +498,7 @@ mod tests {
         let mut ram = [0u8; 16];
         ram[0] = 0x11;
         ram[1] = 0xAB;
-        w.write_freq_hi(0x80, false, &mut ram);
+        w.write_freq_hi(0x80, false, false, &mut ram);
         assert_eq!(ram[0], 0x11, "no corruption when channel disabled");
     }
 
@@ -494,7 +509,7 @@ mod tests {
         let mut w = Wave::new();
         w.length_timer = 4;
         let mut ram = [0u8; 16];
-        w.write_freq_hi(0x40, true, &mut ram); // enable, first half, no trigger
+        w.write_freq_hi(0x40, true, false, &mut ram); // enable, first half, no trigger
         assert_eq!(w.length_timer, 3);
         assert!(w.length_enable);
     }
@@ -506,7 +521,7 @@ mod tests {
         w.enabled = true;
         w.length_timer = 1;
         let mut ram = [0u8; 16];
-        w.write_freq_hi(0x40, true, &mut ram); // length-quirk → 0, no trigger
+        w.write_freq_hi(0x40, true, false, &mut ram); // length-quirk → 0, no trigger
         assert_eq!(w.length_timer, 0);
         assert!(!w.enabled);
     }
@@ -516,7 +531,7 @@ mod tests {
         let mut w = Wave::new();
         w.length_timer = 4;
         let mut ram = [0u8; 16];
-        w.write_freq_hi(0x40, false, &mut ram);
+        w.write_freq_hi(0x40, false, false, &mut ram);
         assert_eq!(w.length_timer, 4);
         assert!(w.length_enable);
     }
@@ -529,7 +544,7 @@ mod tests {
         let mut ram = [0u8; 16];
         // enable length + trigger, first half → trigger reloads to
         // 256 then quirk decrements to 255.
-        w.write_freq_hi(0xC0, true, &mut ram);
+        w.write_freq_hi(0xC0, true, false, &mut ram);
         assert_eq!(w.length_timer, 255);
     }
 
