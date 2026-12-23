@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/emu198x/nintendo-game-boy-apu/compare/emu198x-nintendo-game-boy-apu-v0.1.2...emu198x-nintendo-game-boy-apu-v0.1.3) - 2026-12-23
+
+### Fixed
+
+- start, restart and change the sound channels on the right cycle
+
 ## [0.1.2](https://github.com/emu198x/nintendo-game-boy-apu/compare/emu198x-nintendo-game-boy-apu-v0.1.1...emu198x-nintendo-game-boy-apu-v0.1.2) - 2026-12-22
 
 ### Added
