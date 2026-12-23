@@ -33,10 +33,10 @@ fn enabling_apu_resets_frame_sequencer() {
     apu.write(REG_NR52, 0x80);
     // Run enough ticks to roll the div bit 12 over a few times.
     let _ = run_t(&mut apu, 0x0FFF, 8192 * 3);
-    assert_ne!(apu.frame_step, 0);
+    assert_ne!(apu.timing.frame_step, 0);
     apu.write(REG_NR52, 0x00);
     apu.write(REG_NR52, 0x80);
-    assert_eq!(apu.frame_step, 0);
+    assert_eq!(apu.timing.frame_step, 0);
 }
 
 /// SameSuite `div_write_trigger_10`: with length 2 and the divider bit high
@@ -96,6 +96,21 @@ fn disabling_apu_preserves_length_counters() {
         apu.ch1.length_timer, 43,
         "length preserved through power off"
     );
+}
+
+/// Blargg's `cgb_sound` tests 08 and 11.
+#[test]
+fn a_color_clears_and_locks_the_length_counters_when_off() {
+    let mut apu = Apu::new();
+    apu.set_color(true);
+    apu.write(REG_NR52, 0x80);
+    apu.write(0xFF11, 0x3F);
+    apu.write(0xFF1B, 0xFF);
+    apu.write(REG_NR52, 0x00);
+    assert_eq!((apu.ch1.length_timer, apu.ch3.length_timer), (0, 0));
+    apu.write(0xFF11, 0x3F);
+    apu.write(0xFF1B, 0xFF);
+    assert_eq!((apu.ch1.length_timer, apu.ch3.length_timer), (0, 0));
 }
 
 #[test]
@@ -249,7 +264,7 @@ fn frame_sequencer_steps_on_div_bit_12_falling_edge() {
     apu.tick(div); // bit 12 still high → prev_div_bit becomes true
     div = 0x2000;
     apu.tick(div); // bit 12 low → falling edge, frame_step advances
-    assert_eq!(apu.frame_step, 1);
+    assert_eq!(apu.timing.frame_step, 1);
 }
 
 #[test]
@@ -276,13 +291,9 @@ fn frame_sequencer_clocks_length_on_step_zero() {
 
 #[test]
 fn square_duty_50_percent_pattern_is_half_high() {
-    // CH2 at frequency = 2047 → period reload = (2048-2047)*2 = 2.
-    // The channel frequency timer steps once per two T-cycles (2 MHz),
-    // so it counts 2→1→0 over two steps then reloads + advances the
-    // duty position on the next — one advance every 6 T-cycles. The
-    // advances land on T-cycles 6, 12, 18 … so sampling at the sixth
-    // tick of each window catches the duty position just after it
-    // advances.
+    // CH2 at frequency = 2047 → period = (2048-2047)*2 = 2. The channel
+    // frequency timer steps once per two T-cycles (2 MHz), so the duty
+    // position advances every 4 T-cycles.
     let mut apu = Apu::new();
     apu.write(REG_NR52, 0x80);
     apu.write(0xFF16, 0b10_000000); // duty 2 (50%), no length
@@ -292,9 +303,10 @@ fn square_duty_50_percent_pattern_is_half_high() {
 
     let mut highs = 0;
     let mut lows = 0;
-    let mut div: u16 = 0;
+    // Past the silent first step, to the second.
+    let mut div = run_t(&mut apu, 0, 12);
     for _ in 0..8 {
-        for _ in 0..6 {
+        for _ in 0..4 {
             div = div.wrapping_add(1);
             apu.tick(div);
         }
@@ -377,4 +389,187 @@ fn channel_frequency_timers_run_at_2mhz() {
         t, 32,
         "8 wave steps should take 32 T-cycles at 2 MHz, got {t}"
     );
+}
+
+// -- Channel timing, from SameSuite ------------------------------------
+
+/// Powers the APU on, lets `write` set it up, and returns the T-cycles from
+/// there until `level` is no longer 0.
+fn delay_to_first_output(write: impl Fn(&mut Apu), level: impl Fn(&Apu) -> u8) -> u32 {
+    let mut apu = Apu::new();
+    apu.write(REG_NR52, 0x80);
+    write(&mut apu);
+    let mut div = 0u16;
+    (1..0x1_0000)
+        .find(|_| {
+            div = div.wrapping_add(1);
+            apu.tick(div);
+            level(&apu) != 0
+        })
+        .expect("the channel made no sound")
+}
+
+/// `channel_1_delay` and `channel_1_duty`: the first duty step ends after a
+/// sample and two cycles more, and only then is there any output.
+#[test]
+fn a_square_channel_starts_two_cycles_late() {
+    let delay = delay_to_first_output(
+        |apu| {
+            apu.write(0xFF16, 0xC0); // 75%, high from the second step on
+            apu.write(0xFF17, 0xF0);
+            apu.write(0xFF18, 0xF0); // 16 cycles a step
+            apu.write(0xFF19, 0x87);
+        },
+        |apu| apu.pcm12() >> 4,
+    );
+    assert_eq!(delay, (16 + 2) * 4);
+}
+
+/// `channel_1_duty_delay`: a new duty shows at the next step, not at once.
+#[test]
+fn a_duty_write_waits_for_the_next_step() {
+    let mut apu = Apu::new();
+    apu.write(REG_NR52, 0x80);
+    apu.write(0xFF16, 0xC0);
+    apu.write(0xFF17, 0xF0);
+    apu.write(0xFF18, 0xF0);
+    apu.write(0xFF19, 0x87);
+    let div = run_t(&mut apu, 0, (16 + 2) * 4);
+    assert_eq!(apu.pcm12(), 0xF0);
+    apu.write(0xFF16, 0x00); // 12.5%, low at the second and third steps
+    let div = run_t(&mut apu, div, 16 * 4 - 1);
+    assert_eq!(apu.pcm12(), 0xF0);
+    run_t(&mut apu, div, 1);
+    assert_eq!(apu.pcm12(), 0x00);
+}
+
+/// `channel_1_sweep_restart`: a sweep that overflows stops the channel only
+/// once the check has run, and turning the sweep off first prevents it.
+#[test]
+fn turning_the_sweep_off_cancels_its_overflow_check() {
+    for (cancel, playing) in [(false, 0), (true, 1)] {
+        let mut apu = Apu::new();
+        apu.write(REG_NR52, 0x80);
+        apu.write(0xFF10, 0x11);
+        apu.write(0xFF12, 0xF0);
+        apu.write(0xFF13, 0xFF);
+        apu.write(0xFF14, 0x87); // 2047 + 1023 overflows
+        assert_eq!(apu.read(REG_NR52) & 1, 1, "the check takes time");
+        if cancel {
+            apu.write(0xFF10, 0x00);
+        }
+        run_t(&mut apu, 0, 64);
+        assert_eq!(apu.read(REG_NR52) & 1, playing, "cancel {cancel}");
+    }
+}
+
+/// `channel_3_first_sample` and `channel_3_restart_stop_delay`: nothing plays
+/// before the first fetch, even if the channel had played before.
+#[test]
+fn channel_3_is_silent_until_its_first_fetch() {
+    let mut apu = Apu::new();
+    apu.write(REG_NR52, 0x80);
+    for addr in 0xFF30..=0xFF3F {
+        apu.write(addr, 0xFF);
+    }
+    apu.write(0xFF1C, 0x20);
+    let mut div = 0;
+    for _ in 0..2 {
+        apu.write(0xFF1A, 0x80);
+        apu.write(0xFF1D, 0x00);
+        apu.write(0xFF1E, 0x87); // 256 ticks at 2 MHz a sample
+        div = run_t(&mut apu, div, (256 + 2) * 2);
+        assert_eq!(apu.pcm34(), 0x00);
+        div = run_t(&mut apu, div, 2);
+        assert_eq!(apu.pcm34(), 0x0F);
+        apu.write(0xFF1A, 0x00);
+    }
+}
+
+/// `channel_3_wave_ram_sync`: on a Color, wave RAM reads as the byte being
+/// played. The original Game Boy only answers as the channel fetches.
+#[test]
+fn wave_ram_reads_the_playing_byte_on_a_color() {
+    for (color, expected) in [(false, 0xFF), (true, 0x12)] {
+        let mut apu = Apu::new();
+        apu.set_color(color);
+        apu.write(REG_NR52, 0x80);
+        apu.write(0xFF30, 0x12);
+        apu.write(0xFF35, 0x34);
+        apu.write(0xFF1A, 0x80);
+        apu.write(0xFF1E, 0x87);
+        run_t(&mut apu, 0, 16);
+        assert_eq!(apu.read(0xFF35), expected, "color {color}");
+    }
+}
+
+/// `channel_4_delay` and `channel_4_frequency_alignment`: the cycle at which
+/// the 7-bit LFSR's seventh shift is heard, for a trigger on an even cycle.
+#[test]
+fn channel_4_starts_with_half_a_period_and_its_alignment() {
+    let cases = [
+        (0x08, 2, 2),
+        (0x18, 4, 2),
+        (0x28, 8, 2),
+        (0x38, 16, 2),
+        (0x09, 4, 3),
+        (0x0A, 8, 1),
+        (0x0B, 12, 1),
+        (0x1A, 16, 1),
+        (0x29, 16, 3),
+    ];
+    for (poly, period, start) in cases {
+        let delay = delay_to_first_output(
+            |apu| {
+                apu.write(0xFF21, 0xF0);
+                apu.write(0xFF22, poly);
+                apu.write(0xFF23, 0x80);
+            },
+            |apu| apu.pcm34() >> 4,
+        );
+        assert_eq!(delay, (6 * period + period / 2 + start) * 4, "${poly:02X}");
+    }
+}
+
+/// `channel_4_freq_change`, whose cases change a 4-cycle period to a 16-cycle
+/// one. A new divisor restarts the divider, on its own grid.
+#[test]
+fn a_new_noise_divisor_restarts_the_divider() {
+    // Old and new register, cycles from trigger to write, and cycles from the
+    // write until the output falls.
+    let cases = [
+        (0x18, 0x38, 117, 21),
+        (0x18, 0x1A, 117, 28),
+        (0x18, 0x38, 118, 20),
+        (0x18, 0x1A, 118, 25),
+        (0x09, 0x38, 117, 31),
+        (0x09, 0x1A, 117, 20),
+        (0x09, 0x38, 118, 31),
+        (0x09, 0x1A, 118, 17),
+    ];
+    for (old, new, at, falls) in cases {
+        let mut apu = Apu::new();
+        apu.write(REG_NR52, 0x80);
+        apu.write(0xFF21, 0xF0);
+        apu.write(0xFF22, old);
+        apu.write(0xFF23, 0x80);
+        let div = run_t(&mut apu, 0, at * 4);
+        apu.write(0xFF22, new);
+        let div = run_t(&mut apu, div, (falls - 1) * 4);
+        assert_eq!(apu.pcm34(), 0xF0, "${old:02X} to ${new:02X} at {at}");
+        run_t(&mut apu, div, 4);
+        assert_eq!(apu.pcm34(), 0x00, "${old:02X} to ${new:02X} at {at}");
+    }
+}
+
+#[test]
+fn timing_round_trips_in_one_byte_and_reads_older_states() {
+    for frame_step in [0, 7, MISSED_STEP] {
+        for phase in 0..4 {
+            let back = Timing::from(u8::from(Timing { frame_step, phase }));
+            assert_eq!((back.frame_step, back.phase), (frame_step, phase));
+        }
+        let old = Timing::from(frame_step);
+        assert_eq!((old.frame_step, old.phase), (frame_step, 0));
+    }
 }
