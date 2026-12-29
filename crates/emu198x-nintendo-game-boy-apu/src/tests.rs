@@ -573,3 +573,65 @@ fn timing_round_trips_in_one_byte_and_reads_older_states() {
         assert_eq!((old.frame_step, old.phase), (frame_step, 0));
     }
 }
+
+// -- Running a stretch at once -------------------------------------------
+
+fn random(state: &mut u32) -> u32 {
+    *state ^= *state << 13;
+    *state ^= *state >> 17;
+    *state ^= *state << 5;
+    *state >> 3
+}
+
+/// `run` against `tick`, with register writes at random moments, a counter
+/// that is reset now and then, and the samples compared too.
+#[test]
+fn running_a_stretch_matches_ticking_through_it() {
+    for seed in 1..=16_u32 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9);
+        let mut run = Apu::new();
+        run.set_color(seed % 2 == 0);
+        run.write(REG_NR52, 0x80);
+        let mut ticked = run.clone();
+        let mut div = 0_u16;
+        let mut heard = 0;
+        for _ in 0..6_000 {
+            let most = if random(&mut state) % 8 == 0 {
+                9_000
+            } else {
+                60
+            };
+            let cycles = random(&mut state) % most;
+            run.run(div, cycles);
+            div = run_t(&mut ticked, div, cycles);
+            assert!(
+                postcard::to_allocvec(&run) == postcard::to_allocvec(&ticked),
+                "seed {seed}"
+            );
+            assert!(run.samples == ticked.samples, "seed {seed}: samples");
+            heard += run.samples.iter().filter(|sample| **sample != 0.0).count();
+            run.samples.clear();
+            ticked.samples.clear();
+            if random(&mut state) % 16 == 0 {
+                div = 0;
+                continue;
+            }
+            let value = random(&mut state) as u8;
+            let (register, value) = match random(&mut state) % 12 {
+                0..=3 => (0xFF10 + random(&mut state) as u16 % 0x17, value),
+                // Triggers, and loud enough to hear.
+                4 => (0xFF14 + 5 * (u16::from(value) % 3), value | 0x80),
+                5 => (0xFF12 + 5 * (u16::from(value) % 2), value | 0xF0),
+                6 => (0xFF1A, 0x80),
+                7 => (0xFF21, value | 0xF0),
+                8 => (0xFF23, value | 0x80),
+                9 => (WAVE_RAM_START + u16::from(value & 15), value),
+                // Mostly on.
+                _ => (REG_NR52, if value < 8 { 0 } else { 0x80 }),
+            };
+            run.write(register, value);
+            ticked.write(register, value);
+        }
+        assert!(heard > 10_000, "seed {seed}: only {heard} samples");
+    }
+}

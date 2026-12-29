@@ -62,6 +62,27 @@ impl Wave {
         }
     }
 
+    /// Advance `ticks`, exactly as that many calls to [`Self::tick`] would.
+    pub(crate) fn run(&mut self, mut ticks: u32, wave_ram: &[u8; 16]) {
+        while ticks > 0 {
+            let idle = if self.enabled {
+                ticks.min(u32::from(self.period_timer))
+            } else {
+                ticks
+            };
+            if idle > 0 {
+                self.wave_just_read = false;
+                if self.enabled {
+                    self.period_timer -= idle as u16;
+                }
+                ticks -= idle;
+            } else {
+                self.tick(wave_ram);
+                ticks -= 1;
+            }
+        }
+    }
+
     pub(crate) fn sample(&self) -> f32 {
         if !self.enabled || !self.dac_enabled || self.volume_code == 0 {
             return 0.0;

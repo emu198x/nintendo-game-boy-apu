@@ -248,12 +248,39 @@ impl Square {
         self.step.reload_window = self.step.reload_window.saturating_sub(1);
         self.period_timer = self.period_timer.saturating_sub(1);
         if self.period_timer == 0 {
-            self.period_timer = self.period();
-            self.step.reload_window = RELOAD_WINDOW;
-            self.step.position = (self.step.position + 1) & 0x07;
-            self.step.high =
-                DUTY_TABLE[usize::from(self.duty & 0b11)][usize::from(self.step.position)] == 1;
+            self.next_step();
         }
+    }
+
+    /// Advance `ticks`, exactly as that many calls to [`Self::tick`] would.
+    pub(crate) fn run(&mut self, mut ticks: u32) {
+        while self.shadow.check > 0 && ticks > 0 {
+            self.tick();
+            ticks -= 1;
+        }
+        let elapsed = |left: u8, ticks: u32| left.saturating_sub(ticks.min(255) as u8);
+        self.sweep_timer.hold = elapsed(self.sweep_timer.hold, ticks);
+        if !self.enabled {
+            return;
+        }
+        while ticks > 0 {
+            let to_step = u32::from(self.period_timer.max(1));
+            if to_step > ticks {
+                self.period_timer -= ticks as u16;
+                self.step.reload_window = elapsed(self.step.reload_window, ticks);
+                return;
+            }
+            ticks -= to_step;
+            self.next_step();
+        }
+    }
+
+    fn next_step(&mut self) {
+        self.period_timer = self.period();
+        self.step.reload_window = RELOAD_WINDOW;
+        self.step.position = (self.step.position + 1) & 0x07;
+        self.step.high =
+            DUTY_TABLE[usize::from(self.duty & 0b11)][usize::from(self.step.position)] == 1;
     }
 
     pub(crate) fn sample(&self) -> f32 {

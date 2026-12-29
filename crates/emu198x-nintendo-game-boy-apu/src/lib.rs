@@ -409,6 +409,41 @@ impl Apu {
         }
     }
 
+    /// Advance `cycles` T-cycles, exactly as that many calls to
+    /// [`tick`](Self::tick) would, with a counter that goes up by one before
+    /// each. `div_counter` is what it holds before the first.
+    pub fn run(&mut self, mut div_counter: u16, mut cycles: u32) {
+        const DIV_BIT: u32 = 0x1000;
+        while cycles != 0 {
+            let to_sample = (MASTER_HZ - self.sample_counter).div_ceil(SAMPLE_RATE_HZ);
+            let same_bit = self.prev_div_bit == (u32::from(div_counter) & DIV_BIT != 0);
+            let to_edge = if same_bit {
+                DIV_BIT - u32::from(div_counter) % DIV_BIT
+            } else {
+                1
+            };
+            let quiet = cycles.min(to_sample.min(to_edge) - 1);
+            if quiet == 0 {
+                div_counter = div_counter.wrapping_add(1);
+                self.tick(div_counter);
+                cycles -= 1;
+                continue;
+            }
+            if self.enabled {
+                // The channels move on even counts.
+                let ticks = (u32::from(div_counter & 1) + quiet) / 2;
+                self.timing.phase = (self.timing.phase + (ticks & 3) as u8) & 3;
+                self.ch1.run(ticks);
+                self.ch2.run(ticks);
+                self.ch3.run(ticks, &self.wave_ram);
+                self.ch4.run(ticks);
+            }
+            self.sample_counter += quiet * SAMPLE_RATE_HZ;
+            div_counter = div_counter.wrapping_add(quiet as u16);
+            cycles -= quiet;
+        }
+    }
+
     /// Convenience: tick four T-cycles given the timer's current
     /// counter value. The machine should advance the timer one
     /// T-cycle at a time and pass the post-tick value here, so call
