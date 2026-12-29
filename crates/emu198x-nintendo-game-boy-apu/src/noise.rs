@@ -132,6 +132,20 @@ impl Noise {
         }
     }
 
+    /// Advance `ticks`, exactly as that many calls to [`Self::tick`] would.
+    pub(crate) fn run(&mut self, mut ticks: u32) {
+        while self.enabled && ticks > 0 {
+            let idle = ticks.min(u32::from(self.clock.countdown.saturating_sub(1)));
+            if idle > 0 {
+                self.clock.countdown -= idle as u8;
+                ticks -= idle;
+            } else {
+                self.tick();
+                ticks -= 1;
+            }
+        }
+    }
+
     fn shift_lfsr(&mut self) {
         // XOR bits 0 and 1, shift right, put result in bit 14.
         let new_bit = (self.lfsr ^ (self.lfsr >> 1)) & 1;
