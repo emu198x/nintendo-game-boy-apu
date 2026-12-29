@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/emu198x/nintendo-game-boy-apu/compare/emu198x-nintendo-game-boy-apu-v0.1.3...emu198x-nintendo-game-boy-apu-v0.1.4) - 2026-12-29
+
+### Performance
+
+- run the APU to its next sample or sequencer step
+
 ## [0.1.3](https://github.com/emu198x/nintendo-game-boy-apu/compare/emu198x-nintendo-game-boy-apu-v0.1.2...emu198x-nintendo-game-boy-apu-v0.1.3) - 2026-12-23
 
 ### Fixed
